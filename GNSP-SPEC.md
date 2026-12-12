@@ -248,12 +248,43 @@ If key is present application layer can confirm identity of 0x1 message thru las
 ```
 ## 3. Protocol Operation
 
+How It Works in Practice (Trekking Mesh Example)
+
+Four hikers on a mountain trail carry LoRa/mesh nodes subscribed to the trail.ridge group.
+    Initial Broadcast: Hiker A posts "Water cache is dry" to trail.ridge. Hikers B and C receive it, but Hiker D is behind a ridge and misses the frame.
+    Bloom Sync (Type 0x3): 30 seconds later, Hiker D clears the ridge and broadcasts a Type 0x3 Bloom filter.
+    Recovery: Hiker B sees the 0 bits for Hiker A's message ID, knows Hiker D is missing it, and retransmits the message. Once Hiker D's next Bloom filter shows 1 bits for that ID, peers have the frame.
+
 ### 3.1. Network Transport Configuration
 
 - **Port Mapping:** GNSP daemons SHOULD bind to and listen on UDP port 15100 (GNSP (ASCII - 68) to nibble = 0x3AFC).
 - **Addressing:** Outbound frames are transmitted directly to the local subnet broadcast address (e.g., `255.255.255.255` or `192.168.4.255`)
 
-### 3.2. De-duplication and Storage Pipeline
+### 3.2 Bloom Filter Mode (Probabilistic Set Reconciliation)
+
+Bloom Filter Mode provides single-packet set discovery without session state, ideal for constrained links (128 B acoustic, 255 B LoRa) or as a fast pre-filter before Merkle Trie resolution.
+
+#### 3.2.1. Bit-Array Construction (Sender)
+
+To advertise a newsgroup's state, the sender allocates an $m$-bit zeroed array sized to fit within a single link-layer MTU:
+
+1. **Stream Local Hashes:** Iterate through all local **SipHash-64** message IDs.
+2. **Double-Hash Mapping:** Split each 64-bit ID into two 32-bit unsigned halves ($h_1, h_2$) and set $k$ bit positions without running extra cryptographic hashes:
+
+$$p_i = (h_1 + i \cdot h_2) \bmod m \quad \text{for } i \in \{0, \dots, k-1\}$$
+
+
+3. **Transmit (`Type 0x3`):** Pack the last 300 frames, hash count $k$, and raw bit array into a `Type 0x3` frame and broadcast.
+
+#### 3.2.2. Verification & Sync Triggers (Receiver)
+
+Upon receiving a `Type 0x3` frame, the receiver checks its local IDs against the incoming bit array:
+
+* **Definite Absence (Push Trigger):** If any bit $p_i = 0$ for a local ID, the sender lacks that message. The receiver queues it for transmission (`Type 0x1` or `Type 0xA`), subject to local airtime limits.
+* **Probable Presence:** If all $k$ bits are `1`, the sender likely has the message; suppress retransmission.
+* **Remote Surplus (Pull Escalation):** If the incoming filter's set-bit count (popcount) noticeably exceeds the bits accounted for by matched local messages—or if the filter is saturated (>50% ones)—the sender holds unseen data. The receiver escalates to **Section 3.3 (Merkle Tree Mode)**.
+
+### 3.3. De-duplication and Storage Pipeline
 
 When a GNSP frame is received via the UDP socket:
 
@@ -263,7 +294,7 @@ When a GNSP frame is received via the UDP socket:
 4.  If the hash is already present, the packet is immediately dropped; no processing, re-broadcasting, or disk-write occurs.
 5.  If the hash is unique, the payload is appended to the local storage database under the designated `news_group`, if fast-forward is present add it to its queue.
 
-### 3.3. Archive Tree Reconciliation State Machine
+### 3.4. Archive Tree Reconciliation State Machine
 
 Long-term archive optimization executes in a multi-stage request-response loop that systematically narrows the data search window:
 
@@ -274,14 +305,14 @@ Long-term archive optimization executes in a multi-stage request-response loop t
 5.  **Surgical Recovery:** Once the resolution descent isolates a micro-gap to an un-branched terminal range, nodes bypass the tree layer and issue an updated Type `0x2` RANGE-REQ frame to trigger the final retransmission of the missing raw message content.
 6.  **Timeout Override Loop:** In the event of a protocol timeout where no corresponding Type 0x1 (DATA) messages return within the requested ID range, the requesting node SHALL NOT repeat the passive request. Instead, it MUST transmit its own current local message database entries falling within that exact requested Type 0x2 range to actively force an anti-entropy update on the remote node, subsequently restarting execution from Step 3 (Resolution Descent).
 
-### 3.4. ID 0x1 - Dual-Mode Namespace Layout Policy
+### 3.5. ID 0x1 - Dual-Mode Namespace Layout Policy
 
 To accommodate both high-level user navigation and raw Machine-to-Machine (M2M) communication speeds, the network layer supports two distinct configuration schemes inside the `Group Size` descriptor:
 
 - **Real-Named ASCII Groups (User Space):** For standard USENET or wide-area forum exchanges, the Newsgroup space contains regular printable ASCII strings (e.g., `alt.news`, `mesh`). Because a larger group name naturally consumes byte space inside the static encoder window, selecting a larger group name proportionally decreases the maximum possible message size remaining for that specific frame.
 - **Compact Binary Groups (Local Fast-Chat Space):** For low-overhead tactical street updates, emergency channels, or localized high-speed chat zones, the Newsgroup space is restricted to a compact 1 or 2-byte raw binary address (e.g., `0x00` through `0xFF`). This layout completely optimizes packet layout, leaving the maximum possible byte budget available for text payloads.
 
-### 3.5. ID 0xA - Entropy Coding Execution Rules
+### 3.6. ID 0xA - Entropy Coding Execution Rules
 
 #### A. Pre-Shared Static Weights Engine
 
@@ -821,6 +852,5 @@ Receiving nodes scan the incoming byte stream of text messages to cleanly isolat
                                                                      Type 0x2 RANGE-REQ to pull the 
                                                                      Index 0 Manifest frame from peers.
 ```
-
 
 
